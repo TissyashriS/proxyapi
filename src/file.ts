@@ -1,6 +1,12 @@
 import 'dotenv/config';
 import express from 'express';
 import axios, { AxiosError } from 'axios';
+import { readFileSync } from 'fs';
+import { join, dirname } from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
 
 const app = express();
 
@@ -9,11 +15,38 @@ app.use(express.json());
 // Get token from environment variable
 const HUBSPOT_TOKEN = process.env.HUBSPOT_TOKEN;
 
+// Store webhook history
+interface WebhookLog {
+  time: string;
+  incomingData: any;
+  hubspotPayload: any;
+  hubspotResponse: any;
+}
+const webhookHistory: WebhookLog[] = [];
+
+// Serve UI
+app.get('/', (req, res) => {
+  const html = readFileSync(join(__dirname, 'ui.html'), 'utf-8');
+  res.type('html').send(html);
+});
+
+// API to get webhook history
+app.get('/api/webhooks', (req, res) => {
+  res.json([...webhookHistory].reverse());
+});
+
+// API to clear webhook history
+app.delete('/api/webhooks', (req, res) => {
+  webhookHistory.length = 0;
+  res.json({ cleared: true });
+});
+
 app.post('/webhook', async (req, res) => {
+  const incomingData = req.body;
   const data = req.body.data.data;
   console.log('received body data', req.body.data.data);
   
-  const hubspotBody = {
+  const hubspotPayload = {
     properties: {
       email: data.email,
       firstname: data.name,
@@ -23,12 +56,14 @@ app.post('/webhook', async (req, res) => {
     }
   };
 
-  console.log('hubspotBody', hubspotBody);
+  console.log('hubspotPayload', hubspotPayload);
+  
+  let hubspotResponse: any;
   
   try {
     const response = await axios.post(
       'https://api.hubapi.com/crm/v3/objects/contacts',
-      hubspotBody,
+      hubspotPayload,
       {
         headers: {
           Authorization: `Bearer ${HUBSPOT_TOKEN}`,
@@ -36,6 +71,20 @@ app.post('/webhook', async (req, res) => {
         }
       }
     );
+
+    hubspotResponse = {
+      success: true,
+      hubspotId: response.data.id,
+      data: response.data
+    };
+
+    // Store in history
+    webhookHistory.push({
+      time: new Date().toISOString(),
+      incomingData,
+      hubspotPayload,
+      hubspotResponse
+    });
 
     res.status(201).json({ success: true, hubspotId: response.data.id });
   } catch (err) {
@@ -45,6 +94,21 @@ app.post('/webhook', async (req, res) => {
       error.response?.status,
       JSON.stringify(error.response?.data, null, 2)
     );
+
+    hubspotResponse = {
+      success: false,
+      status: error.response?.status,
+      error: error.response?.data || error.message
+    };
+
+    // Store in history even on error
+    webhookHistory.push({
+      time: new Date().toISOString(),
+      incomingData,
+      hubspotPayload,
+      hubspotResponse
+    });
+
     res.status(500).json({
       success: false,
       error: error.response?.data || error.message
